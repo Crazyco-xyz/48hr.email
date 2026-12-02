@@ -1,6 +1,6 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
-const { once } = require('node:events')
+const { once, on } = require('node:events')
 const net = require('node:net')
 const fs = require('node:fs/promises')
 const os = require('node:os')
@@ -10,6 +10,7 @@ const { spawn } = require('node:child_process')
 // Direct module tests use fixture configuration and never need live mail credentials.
 process.env.UX_DEBUG_MODE = 'true'
 process.env.EMAIL_DOMAINS = '["fixture.example"]'
+process.env.HTTP_PORT = '0'
 
 const browserHeaders = {
 	'user-agent': 'Mozilla/5.0 Firefox/140.0',
@@ -97,6 +98,78 @@ test('upgraded SMTP and mail parser preserve forwarded MIME content without send
 	assert.match(parsed.html, /Fixture body/)
 	assert.equal(parsed.attachments[0].content.toString(), 'fixture attachment')
 })
+
+test('real Socket.IO polling upgrades to WebSocket and releases signed-in notification listeners',
+	{ timeout: 10000 }, async (t) => {
+		const WebSocket = require('ws')
+		const ClientNotification = require('../infrastructure/web/client-notification')
+		// The real web module imports a limiter with a periodic cleanup. Own its
+		// timer just as the API-router harness does, without changing production.
+		const cleanupTimers = []
+		const originalSetInterval = setInterval
+		const intervalMock = test.mock.method(globalThis, 'setInterval', (...args) => {
+			const timer = originalSetInterval(...args)
+			cleanupTimers.push(timer)
+			return timer
+		})
+		t.after(() => cleanupTimers.forEach(clearInterval))
+		let web
+		try {
+			web = require('../infrastructure/web/web')
+		} finally {
+			intervalMock.mock.restore()
+		}
+		const { io, server } = web
+		const notification = new ClientNotification()
+		notification.use(io)
+		let client
+		let packets
+		try {
+			if (!server.listening) await once(server, 'listening')
+			const port = server.address().port
+			const response = await fetch(
+				`http://127.0.0.1:${port}/socket.io/?EIO=4&transport=polling`,
+			)
+			assert.equal(response.status, 200)
+			const opening = await response.text()
+			assert.equal(opening[0], '0')
+			const handshake = JSON.parse(opening.slice(1))
+			assert.ok(handshake.upgrades.includes('websocket'))
+			client = new WebSocket(
+				`ws://127.0.0.1:${port}/socket.io/?EIO=4&transport=websocket&sid=${encodeURIComponent(handshake.sid)}`,
+			)
+			packets = on(client, 'message', { signal: AbortSignal.timeout(5000) })
+			const readPacket = async () => (await packets.next()).value[0].toString()
+			await once(client, 'open')
+			client.send('2probe')
+			assert.equal(await readPacket(), '3probe')
+			client.send('5')
+			const connected = once(io, 'connection')
+			client.send('40')
+			assert.match(await readPacket(), /^40\{/)
+			const [socket] = await connected
+			assert.equal(socket.conn.transport.name, 'websocket')
+			const signedIn = once(socket, 'sign in')
+			client.send('42["sign in","Fixture@example.com"]')
+			await signedIn
+			assert.equal(notification.listenerCount('fixture@example.com'), 1)
+			notification.emit('fixture@example.com')
+			assert.equal(await readPacket(), '42["new emails"]')
+			assert.equal(await readPacket(), '42["stats-update"]')
+			const disconnected = once(socket, 'disconnect')
+			const closed = once(client, 'close')
+			client.close()
+			await disconnected
+			await closed
+			assert.equal(notification.listenerCount('fixture@example.com'), 0)
+			assert.equal(io.engine.clientsCount, 0)
+		} finally {
+			if (client && client.readyState !== WebSocket.CLOSED) client.terminate()
+			if (packets) await packets.return()
+			await new Promise((resolve) => io.close(resolve))
+		}
+		assert.equal(server.listening, false)
+	})
 
 test(
 	'upgraded app boots and renders real Twig pages with healthy API JSON',
